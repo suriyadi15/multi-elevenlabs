@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.log
+
+# secrets — never commit
+keys.json
+multi-elevenlabs.json
+.env
+.env.*
+!.env.example

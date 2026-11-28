@@ -1,0 +1,9 @@
+{
+  "keys": [
+    { "key": "sk_first_key_here", "label": "main" },
+    { "key": "sk_second_key_here", "label": "backup" }
+  ],
+  "host": "127.0.0.1",
+  "port": 8787,
+  "proxyToken": ""
+}

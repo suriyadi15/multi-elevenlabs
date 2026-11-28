@@ -1,0 +1,38 @@
+{
+  "name": "multi-elevenlabs",
+  "version": "0.1.0",
+  "description": "ElevenLabs API key pool — local HTTP proxy + CLI with automatic key rotation",
+  "type": "module",
+  "bin": {
+    "mel": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "serve": "bun run src/index.ts serve",
+    "build": "bun build src/index.ts --compile --minify --outfile dist/mel",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "link": "bun link"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "elevenlabs",
+    "tts",
+    "api-key-rotation",
+    "proxy",
+    "bun",
+    "cli"
+  ],
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.7.0"
+  }
+}
