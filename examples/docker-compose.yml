@@ -1,0 +1,16 @@
+services:
+  mel:
+    build:
+      context: ..
+    environment:
+      ELEVENLABS_KEYS: ${ELEVENLABS_KEYS:?set ELEVENLABS_KEYS in .env}
+      MEL_STRATEGY: least-used
+      MEL_ADMIN_TOKEN: ${MEL_ADMIN_TOKEN:-}
+    ports:
+      - "127.0.0.1:8790:8790"
+    volumes:
+      - mel-state:/home/mel/.config/multi-elevenlabs
+    restart: unless-stopped
+
+volumes:
+  mel-state:

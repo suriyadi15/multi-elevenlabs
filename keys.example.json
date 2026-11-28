@@ -1,9 +1,15 @@
 {
-  "keys": [
-    { "key": "sk_first_key_here", "label": "main" },
-    { "key": "sk_second_key_here", "label": "backup" }
-  ],
   "host": "127.0.0.1",
-  "port": 8787,
-  "proxyToken": ""
+  "port": 8790,
+  "strategy": "least-used",
+  "cooldownMs": 60000,
+  "maxCooldownMs": 1800000,
+  "quotaCooldownMs": 3600000,
+  "timeoutMs": 300000,
+  "baseUrl": "https://api.elevenlabs.io",
+  "adminToken": null,
+  "keys": [
+    { "key": "sk_replace_with_first_key", "label": "main" },
+    { "key": "sk_replace_with_second_key", "label": "backup" }
+  ]
 }

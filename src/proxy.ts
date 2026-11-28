@@ -1,11 +1,10 @@
-import type { AppConfig } from "./config.ts";
-import { maskKey, maskKeyAscii } from "./config.ts";
-import type { KeyPool } from "./keypool.ts";
-import { PoolExhaustedError } from "./keypool.ts";
-import { requestWithRotation } from "./api.ts";
-import { VERSION } from "./version.ts";
+import type { Server, ServerWebSocket } from "bun";
+import type { Config } from "./config";
+import { maskKey } from "./config";
+import type { KeyPool } from "./pool";
+import { callWithRotation, NoKeyAvailableError } from "./rotate";
 
-const HOP_BY_HOP = [
+const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
   "proxy-authenticate",
@@ -14,157 +13,288 @@ const HOP_BY_HOP = [
   "trailer",
   "transfer-encoding",
   "upgrade",
-];
-
-const STRIP_REQUEST_HEADERS = new Set([
-  ...HOP_BY_HOP,
   "host",
-  "xi-api-key",
-  "authorization",
   "content-length",
-  "accept-encoding",
-  "x-proxy-token",
 ]);
 
-const STRIP_RESPONSE_HEADERS = new Set([...HOP_BY_HOP, "content-encoding", "content-length"]);
+/** Bodies larger than this are streamed once (no failover retry). */
+const MAX_BUFFERED_BODY = 16 * 1024 * 1024;
 
-const CORS_HEADERS: Record<string, string> = {
+const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-allow-headers": "*",
-  "access-control-expose-headers": "x-mel-key, x-mel-attempts",
+  "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+  "access-control-allow-headers": "content-type,xi-api-key,authorization,accept",
+  "access-control-expose-headers": "x-mel-key,x-mel-attempts,request-id",
   "access-control-max-age": "86400",
 };
 
-interface ProxyOptions {
-  quiet?: boolean;
+export interface ProxyOptions {
+  cfg: Config;
+  pool: KeyPool;
+  log?: (message: string) => void;
+  verbose?: boolean;
 }
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return Response.json(payload, {
+export interface ProxyHandle {
+  server: Server<unknown>;
+  stats: { requests: number; errors: number; startedAt: number };
+}
+
+interface WsSession {
+  upstream: WebSocket | null;
+  keyId: string;
+  open: boolean;
+  queue: (string | Uint8Array)[];
+}
+
+function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data, null, 2) + "\n", {
     status,
-    headers: { ...CORS_HEADERS, "cache-control": "no-store" },
+    headers: { "content-type": "application/json; charset=utf-8", ...CORS, ...extra },
   });
 }
 
-function authorized(req: Request, token: string | undefined): boolean {
-  if (!token) return true;
-  const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  const xi = req.headers.get("xi-api-key");
-  const custom = req.headers.get("x-proxy-token");
-  return [bearer, xi, custom].some((value) => value === token);
+function isProxyable(pathname: string): boolean {
+  return pathname === "/v1" || pathname === "/v2" || pathname.startsWith("/v1/") || pathname.startsWith("/v2/");
 }
 
-export function startProxy(config: AppConfig, pool: KeyPool, options: ProxyOptions = {}) {
+export function createProxy({ cfg, pool, log = () => {}, verbose = false }: ProxyOptions): ProxyHandle {
+  const baseUrl = cfg.baseUrl.replace(/\/+$/, "");
   const startedAt = Date.now();
-  const log = (line: string) => {
-    if (options.quiet) return;
-    const stamp = new Date().toISOString().slice(11, 19);
-    console.log(`${stamp} ${line}`);
+  const stats = { requests: 0, errors: 0, startedAt };
+
+  const unauthorized = (req: Request): boolean => {
+    if (!cfg.adminToken) return false;
+    const auth = req.headers.get("authorization") ?? "";
+    const key = req.headers.get("x-admin-token") ?? "";
+    return auth !== `Bearer ${cfg.adminToken}` && key !== cfg.adminToken;
   };
 
-  const server = Bun.serve({
-    hostname: config.host,
-    port: config.port,
-    idleTimeout: 255,
-    async fetch(req: Request) {
-      const url = new URL(req.url);
-      const method = req.method.toUpperCase();
+  async function adminSnapshot(req: Request): Promise<Response> {
+    if (unauthorized(req)) return json({ error: "unauthorized" }, 401);
+    const snapshot = pool.snapshot();
+    return json({
+      strategy: cfg.strategy,
+      baseUrl,
+      uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+      requests: stats.requests,
+      errors: stats.errors,
+      keys: snapshot.map((s, i) => ({
+        ...s,
+        masked: maskKey(pool.entries[i]?.key ?? ""),
+      })),
+    });
+  }
 
-      if (method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
+  async function proxyHttp(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const headers = new Headers();
+    for (const [name, value] of req.headers) {
+      const lower = name.toLowerCase();
+      if (HOP_BY_HOP.has(lower)) continue;
+      if (lower === "xi-api-key" || lower === "authorization") continue;
+      headers.set(name, value);
+    }
+    // Keep bytes untouched (important for audio) and avoid double decompression.
+    headers.set("accept-encoding", "identity");
+
+    let body: Bun.BodyInit | undefined;
+    let retryable = true;
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+
+    if (hasBody) {
+      const declared = Number(req.headers.get("content-length") ?? NaN);
+      if (Number.isFinite(declared) && declared > MAX_BUFFERED_BODY) {
+        body = req.body ?? undefined;
+        retryable = false;
+      } else {
+        body = await req.arrayBuffer();
       }
+    }
 
-      // Local observability endpoints (never proxied upstream).
-      if (url.pathname === "/health" || url.pathname === "/") {
-        return jsonResponse({
-          ok: true,
-          name: "multi-elevenlabs",
-          version: VERSION,
-          uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-          keys: { total: pool.size, available: pool.available },
-          upstream: config.baseUrl,
-        });
-      }
+    const upstreamPath = `${url.pathname}${url.search}`;
 
-      if (url.pathname === "/__keys") {
-        if (!authorized(req, config.proxyToken)) {
-          return jsonResponse({ error: "unauthorized" }, 401);
-        }
-        return jsonResponse({
-          total: pool.size,
-          available: pool.available,
-          keys: pool.stats(),
-        });
-      }
-
-      if (!authorized(req, config.proxyToken)) {
-        return jsonResponse({ error: "unauthorized: send Authorization: Bearer <proxy token>" }, 401);
-      }
-
-      const headers = new Headers();
-      for (const [name, value] of req.headers.entries()) {
-        if (!STRIP_REQUEST_HEADERS.has(name.toLowerCase())) headers.set(name, value);
-      }
-
-      const hasBody = method !== "GET" && method !== "HEAD";
-      const target = `${config.baseUrl}${url.pathname}${url.search}`;
-      const started = performance.now();
-
-      try {
-        const { response, key, attempts } = await requestWithRotation(
-          pool,
-          config.baseUrl,
-          `${url.pathname}${url.search}`,
-          { method, headers, body: hasBody ? req.body : undefined },
+    try {
+      const { response, keyId, attempts } = await callWithRotation(
+        pool,
+        baseUrl,
+        upstreamPath,
+        { method: req.method, headers, body },
+        {
+          maxAttempts: retryable ? Math.max(1, pool.size) : 1,
+          timeoutMs: cfg.timeoutMs,
+          logger: verbose ? log : undefined,
+        },
+      );
+      return forwardResponse(response, keyId, attempts);
+    } catch (err) {
+      if (err instanceof NoKeyAvailableError) {
+        stats.errors += 1;
+        const retryAfter = Number.isFinite(err.retryAfterMs)
+          ? String(Math.ceil(err.retryAfterMs / 1000))
+          : undefined;
+        return json(
+          { error: "no_key_available", message: err.message },
+          503,
+          retryAfter ? { "retry-after": retryAfter } : {},
         );
-
-        const outHeaders = new Headers();
-        response.headers.forEach((value, name) => {
-          if (!STRIP_RESPONSE_HEADERS.has(name.toLowerCase())) outHeaders.set(name, value);
-        });
-        for (const [name, value] of Object.entries(CORS_HEADERS)) outHeaders.set(name, value);
-        outHeaders.set("x-mel-key", maskKeyAscii(key.key));
-        outHeaders.set("x-mel-key-label", key.label);
-        outHeaders.set("x-mel-attempts", String(attempts));
-
-        const ms = Math.round(performance.now() - started);
-        log(`${method} ${url.pathname} ${response.status} key=${key.label} ${ms}ms`);
-
-        return new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: outHeaders,
-        });
-      } catch (error) {
-        const ms = Math.round(performance.now() - started);
-        if (error instanceof PoolExhaustedError) {
-          log(`${method} ${url.pathname} 503 pool-exhausted ${ms}ms`);
-          return jsonResponse(
-            { error: "all_keys_unavailable", message: error.message, retryInMs: error.retryInMs ?? null },
-            503,
-          );
-        }
-        log(`${method} ${url.pathname} 502 ${(error as Error).message} ${ms}ms`);
-        return jsonResponse({ error: "upstream_error", message: (error as Error).message }, 502);
       }
+      stats.errors += 1;
+      const message = (err as Error).message;
+      log(`proxy error: ${message}`);
+      return json({ error: "proxy_error", message }, 502);
+    }
+  }
+
+  function forwardResponse(upstream: Response, keyId: string, attempts: number): Response {
+    const headers = new Headers(upstream.headers);
+    for (const name of ["content-encoding", "content-length", "transfer-encoding", "connection"]) {
+      headers.delete(name);
+    }
+    for (const [k, v] of Object.entries(CORS)) headers.set(k, v);
+    headers.set("x-mel-key", keyId);
+    headers.set("x-mel-attempts", String(attempts));
+
+    const noBody = upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
+    return new Response(noBody ? null : upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers,
+    });
+  }
+
+  function handleUpgrade(req: Request, server: Server<unknown>, pathname: string): Response | undefined {
+    const url = new URL(req.url);
+    const acquired = pool.acquire();
+    if (!acquired) {
+      return json({ error: "no_key_available", message: "All API keys are disabled or cooling down." }, 503);
+    }
+
+    const target = `${baseUrl.replace(/^http/, "ws")}${pathname}${url.search}`;
+    const session: WsSession = { upstream: null, keyId: acquired.entry.id, open: false, queue: [] };
+
+    const upgraded = server.upgrade(req, { data: { session, target, key: acquired.entry.key } });
+    if (!upgraded) return json({ error: "upgrade_failed" }, 400);
+    return undefined;
+  }
+
+  const server = Bun.serve({
+    hostname: cfg.host,
+    port: cfg.port,
+    idleTimeout: 0,
+
+    async fetch(req: Request, srv: Server<unknown>) {
+      const url = new URL(req.url);
+      const pathname = url.pathname;
+
+      if (req.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS });
+      }
+
+      if (pathname === "/" || pathname === "/health" || pathname === "/healthz") {
+        return json({
+          name: "multi-elevenlabs",
+          status: "ok",
+          strategy: cfg.strategy,
+          keys: { total: pool.size, usable: pool.availableCount() },
+          uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+          endpoints: ["/v1/*", "/v2/*", "/health", "/__keys"],
+        });
+      }
+
+      if (pathname === "/__keys") {
+        if (req.method === "POST" && new URL(req.url).searchParams.get("action") === "reset") {
+          if (unauthorized(req)) return json({ error: "unauthorized" }, 401);
+          pool.reset();
+          return json({ ok: true, keys: pool.snapshot() });
+        }
+        return adminSnapshot(req);
+      }
+
+      if (pathname === "/__stats") {
+        if (unauthorized(req)) return json({ error: "unauthorized" }, 401);
+        return json({
+          requests: stats.requests,
+          errors: stats.errors,
+          uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+          keys: pool.snapshot(),
+        });
+      }
+
+      if (!isProxyable(pathname)) {
+        return json({ error: "not_found", message: `Nothing at ${pathname}` }, 404);
+      }
+
+      if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
+        return handleUpgrade(req, srv, pathname);
+      }
+
+      stats.requests += 1;
+      const started = performance.now();
+      const res = await proxyHttp(req);
+      if (verbose) {
+        log(
+          `${req.method} ${pathname} → ${res.status} (${Math.round(performance.now() - started)}ms, key ${res.headers.get("x-mel-key") ?? "-"})`,
+        );
+      }
+      return res;
+    },
+
+    websocket: {
+      open(ws: ServerWebSocket<{ session: WsSession; target: string; key: string }>) {
+        const { session, target, key } = ws.data;
+        const upstream = new WebSocket(target, {
+          headers: { "xi-api-key": key },
+        } as unknown as string[]);
+        session.upstream = upstream;
+
+        upstream.onopen = () => {
+          session.open = true;
+          pool.reportSuccess(session.keyId);
+          for (const msg of session.queue) upstream.send(msg);
+          session.queue = [];
+        };
+        upstream.onmessage = (event) => {
+          try {
+            ws.send(event.data as string | Uint8Array);
+          } catch {
+            /* client gone */
+          }
+        };
+        upstream.onerror = () => {
+          pool.reportFailure(session.keyId, 0, "websocket upstream error");
+          try {
+            ws.close(1011, "upstream error");
+          } catch {
+            /* ignore */
+          }
+        };
+        upstream.onclose = (event) => {
+          try {
+            ws.close(event.code === 1005 ? 1000 : event.code, event.reason);
+          } catch {
+            /* ignore */
+          }
+        };
+      },
+
+      message(ws: ServerWebSocket<{ session: WsSession }>, message: string | Uint8Array) {
+        const session = ws.data.session;
+        if (!session.upstream) return;
+        if (session.open) session.upstream.send(message);
+        else session.queue.push(message);
+      },
+
+      close(ws: ServerWebSocket<{ session: WsSession }>, code: number, reason: string) {
+        const session = ws.data.session;
+        try {
+          session.upstream?.close(code === 1005 ? 1000 : code, reason);
+        } catch {
+          /* ignore */
+        }
+      },
     },
   });
 
-  return server;
-}
-
-export function printProxyBanner(config: AppConfig, pool: KeyPool): void {
-  const labels = pool.rawEntries().map((entry) => `${entry.label}:${maskKey(entry.key)}`).join(", ");
-  console.log("");
-  console.log(`  multi-elevenlabs ${VERSION}`);
-  console.log(`  proxy    http://${config.host}:${config.port}`);
-  console.log(`  upstream ${config.baseUrl}`);
-  console.log(`  keys     ${pool.size} (${labels})`);
-  if (config.proxyToken) console.log("  auth     proxy token enabled");
-  if (config.configFile) console.log(`  config   ${config.configFile}`);
-  console.log("");
-  console.log(`  point your client at:  baseURL = "http://${config.host}:${config.port}"`);
-  console.log(`  health check:          curl http://${config.host}:${config.port}/health`);
-  console.log("");
+  return { server, stats };
 }

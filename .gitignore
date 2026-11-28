@@ -1,10 +1,14 @@
 node_modules/
 dist/
-*.log
-
-# secrets — never commit
-keys.json
-multi-elevenlabs.json
+coverage/
 .env
 .env.*
 !.env.example
+*.mp3
+*.wav
+*.opus
+*.pcm
+*.ulaw
+.DS_Store
+.vscode/
+.idea/

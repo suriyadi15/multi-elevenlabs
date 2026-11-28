@@ -5,8 +5,8 @@
     "": {
       "name": "multi-elevenlabs",
       "devDependencies": {
-        "@types/bun": "^1.2.0",
-        "typescript": "^5.7.0",
+        "@types/bun": "latest",
+        "typescript": "^5.6.0",
       },
     },
   },

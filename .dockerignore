@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+.git
+.github
+tests
+docs
+examples
+*.mp3
+*.wav

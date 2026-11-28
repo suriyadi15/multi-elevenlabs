@@ -1,4 +1,4 @@
-name: CI
+name: ci
 
 on:
   push:
@@ -7,13 +7,23 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun install
+      - run: bun install --frozen-lockfile
       - run: bunx tsc --noEmit
       - run: bun test
-      - run: bun build src/index.ts --compile --minify --outfile dist/mel
+      - name: build standalone binary
+        run: bun build --compile --minify src/index.ts --outfile dist/mel
+      - name: smoke test binary
+        run: |
+          ./dist/mel version
+          ./dist/mel help | head -5

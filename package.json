@@ -1,38 +1,48 @@
 {
   "name": "multi-elevenlabs",
   "version": "0.1.0",
-  "description": "ElevenLabs API key pool — local HTTP proxy + CLI with automatic key rotation",
+  "description": "ElevenLabs multi-key rotation proxy and CLI \u2014 unlimited-ish keys, one endpoint",
   "type": "module",
   "bin": {
-    "mel": "./src/index.ts"
+    "mel": "./src/index.ts",
+    "multi-elevenlabs": "./src/index.ts"
   },
   "scripts": {
-    "start": "bun run src/index.ts",
-    "serve": "bun run src/index.ts serve",
-    "build": "bun build src/index.ts --compile --minify --outfile dist/mel",
-    "typecheck": "tsc --noEmit",
+    "dev": "bun run src/index.ts",
+    "start": "bun run src/index.ts serve",
+    "build": "bun build --compile --minify src/index.ts --outfile dist/mel",
     "test": "bun test",
-    "link": "bun link"
+    "typecheck": "tsc --noEmit",
+    "release": "sh scripts/release.sh",
+    "prepublishOnly": "bun test && bunx tsc --noEmit"
   },
   "files": [
     "src",
+    "install.sh",
     "README.md",
     "LICENSE"
   ],
+  "engines": {
+    "bun": ">=1.1.0"
+  },
   "keywords": [
     "elevenlabs",
     "tts",
-    "api-key-rotation",
+    "text-to-speech",
+    "api-key",
+    "rotation",
     "proxy",
-    "bun",
-    "cli"
+    "cli",
+    "bun"
   ],
-  "engines": {
-    "bun": ">=1.2.0"
-  },
   "license": "MIT",
+  "author": "Suriyadi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/suriyadi15/multi-elevenlabs.git"
+  },
   "devDependencies": {
-    "@types/bun": "^1.2.0",
-    "typescript": "^5.7.0"
+    "@types/bun": "latest",
+    "typescript": "^5.6.0"
   }
 }

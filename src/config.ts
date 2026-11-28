@@ -1,210 +1,193 @@
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export const VERSION = "0.1.0";
 export const DEFAULT_BASE_URL = "https://api.elevenlabs.io";
-export const DEFAULT_HOST = "127.0.0.1";
-export const DEFAULT_PORT = 8787;
-export const DEFAULT_COOLDOWN_MS = 30_000;
-export const DEFAULT_QUOTA_COOLDOWN_MS = 3_600_000;
-export const DEFAULT_MAX_COOLDOWN_MS = 15 * 60_000;
-export const DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM";
-export const DEFAULT_MODEL_ID = "eleven_multilingual_v2";
-export const DEFAULT_OUTPUT_FORMAT = "mp3_44100_128";
+export const DEFAULT_VOICE = "21m00Tcm4TlvDq8ikWAM";
+
+export type Strategy = "round-robin" | "least-used";
 
 export interface KeyEntry {
+  /** Short stable fingerprint, safe to print. */
+  id: string;
+  /** The secret. Never logged. */
   key: string;
   label?: string;
+  addedAt: number;
 }
 
-export interface AppConfig {
-  keys: KeyEntry[];
-  baseUrl: string;
+export interface Config {
   host: string;
   port: number;
-  proxyToken?: string;
+  strategy: Strategy;
   cooldownMs: number;
-  quotaCooldownMs: number;
   maxCooldownMs: number;
-  configFile?: string;
+  quotaCooldownMs: number;
+  timeoutMs: number;
+  baseUrl: string;
+  /** When set, /__keys and /__stats require `Authorization: Bearer <token>`. */
+  adminToken: string | null;
+  keys: KeyEntry[];
+}
+
+export const DEFAULT_CONFIG: Config = {
+  host: "127.0.0.1",
+  port: 8790,
+  strategy: "round-robin",
+  cooldownMs: 60_000,
+  maxCooldownMs: 30 * 60_000,
+  quotaCooldownMs: 60 * 60_000,
+  timeoutMs: 300_000,
+  baseUrl: DEFAULT_BASE_URL,
+  adminToken: null,
+  keys: [],
+};
+
+export function configDir(): string {
+  if (process.env.MEL_CONFIG_DIR) return process.env.MEL_CONFIG_DIR;
+  const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(xdg, "multi-elevenlabs");
+}
+
+export function configPath(): string {
+  return join(configDir(), "config.json");
+}
+
+export function statePath(): string {
+  return join(configDir(), "state.json");
+}
+
+export function fingerprint(key: string): string {
+  return createHash("sha256").update(key.trim()).digest("hex").slice(0, 8);
+}
+
+export function maskKey(key: string): string {
+  const k = key.trim();
+  if (k.length <= 10) return "****";
+  return `${k.slice(0, 4)}…${k.slice(-4)}`;
+}
+
+export function makeEntry(key: string, label?: string): KeyEntry {
+  return { id: fingerprint(key), key: key.trim(), label, addedAt: Date.now() };
+}
+
+export function parseKeyList(raw: string): string[] {
+  return raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+    .filter((s) => s.length >= 16 && !s.startsWith("#"));
+}
+
+/** Keys from environment, if any. */
+export function envKeys(): KeyEntry[] {
+  const raw = process.env.MEL_KEYS || process.env.ELEVENLABS_KEYS || "";
+  return parseKeyList(raw).map((k) => makeEntry(k));
+}
+
+export function readConfig(): Config {
+  const path = configPath();
+  if (!existsSync(path)) return { ...DEFAULT_CONFIG, keys: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Config>;
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+    };
+  } catch (err) {
+    throw new Error(`Cannot parse ${path}: ${(err as Error).message}`);
+  }
+}
+
+export function writeConfig(cfg: Config): void {
+  const dir = configDir();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = configPath();
+  writeFileSync(path, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    /* best effort */
+  }
 }
 
 export interface CliOverrides {
-  config?: string;
-  keys?: string;
-  baseUrl?: string;
   host?: string;
   port?: number;
-  token?: string;
+  strategy?: Strategy;
+  baseUrl?: string;
+  timeoutMs?: number;
   cooldownMs?: number;
-  quotaCooldownMs?: number;
+  adminToken?: string;
 }
 
-export class ConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ConfigError";
+/**
+ * Resolve effective config.
+ * Priority: explicit CLI flags > env settings > config file > defaults.
+ */
+export function resolveConfig(overrides: CliOverrides = {}): Config {
+  const cfg = readConfig();
+  const keys = dedupeKeys([...envKeys(), ...cfg.keys]);
+
+  const resolved: Config = {
+    ...cfg,
+    host: overrides.host ?? process.env.MEL_HOST ?? cfg.host,
+    port: overrides.port ?? (process.env.MEL_PORT ? Number(process.env.MEL_PORT) : cfg.port),
+    strategy:
+      overrides.strategy ??
+      (process.env.MEL_STRATEGY as Strategy | undefined) ??
+      cfg.strategy,
+    baseUrl: overrides.baseUrl ?? process.env.MEL_BASE_URL ?? cfg.baseUrl,
+    timeoutMs:
+      overrides.timeoutMs ??
+      (process.env.MEL_TIMEOUT_MS ? Number(process.env.MEL_TIMEOUT_MS) : cfg.timeoutMs),
+    cooldownMs:
+      overrides.cooldownMs ??
+      (process.env.MEL_COOLDOWN_MS ? Number(process.env.MEL_COOLDOWN_MS) : cfg.cooldownMs),
+    maxCooldownMs: process.env.MEL_MAX_COOLDOWN_MS
+      ? Number(process.env.MEL_MAX_COOLDOWN_MS)
+      : cfg.maxCooldownMs,
+    quotaCooldownMs: process.env.MEL_QUOTA_COOLDOWN_MS
+      ? Number(process.env.MEL_QUOTA_COOLDOWN_MS)
+      : cfg.quotaCooldownMs,
+    adminToken: overrides.adminToken ?? process.env.MEL_ADMIN_TOKEN ?? cfg.adminToken ?? null,
+    keys,
+  };
+  if (resolved.strategy !== "round-robin" && resolved.strategy !== "least-used") {
+    resolved.strategy = "round-robin";
   }
+  return resolved;
 }
 
-export function candidateConfigPaths(explicit?: string): string[] {
-  const paths: string[] = [];
-  if (explicit) paths.push(explicit);
-  if (process.env["MEL_CONFIG"]) paths.push(process.env["MEL_CONFIG"]);
-
-  paths.push(join(process.cwd(), "multi-elevenlabs.json"));
-  paths.push(join(process.cwd(), "keys.json"));
-
-  const xdg = process.env["XDG_CONFIG_HOME"] || join(homedir(), ".config");
-  paths.push(join(xdg, "multi-elevenlabs", "config.json"));
-  paths.push(join(xdg, "multi-elevenlabs", "keys.json"));
-
-  return [...new Set(paths)];
-}
-
-/** Accepts "sk_a, sk_b", "main=sk_a,backup=sk_b", newlines, and # comments. */
-export function splitKeys(raw: string): KeyEntry[] {
-  return raw
-    .split("\n")
-    .map((line) => line.replace(/#.*$/, ""))
-    .join("\n")
-    .split(/[\s,]+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
-    .map((part) => {
-      const eq = part.indexOf("=");
-      if (eq > 0) {
-        return { key: part.slice(eq + 1).trim(), label: part.slice(0, eq).trim() };
-      }
-      return { key: part };
-    })
-    .filter((entry) => entry.key.length > 0);
-}
-
-function normalizeKeys(raw: unknown): KeyEntry[] {
-  if (raw == null) return [];
-  if (typeof raw === "string") return splitKeys(raw);
-  if (Array.isArray(raw)) return raw.flatMap((item) => normalizeKeys(item));
-  if (typeof raw === "object") {
-    const obj = raw as Record<string, unknown>;
-    const key = obj["key"] ?? obj["apiKey"] ?? obj["value"];
-    if (typeof key === "string" && key.trim().length > 0) {
-      const label = obj["label"] ?? obj["name"];
-      return [{ key: key.trim(), label: typeof label === "string" ? label : undefined }];
-    }
-  }
-  return [];
-}
-
-function dedupe(entries: KeyEntry[]): KeyEntry[] {
+export function dedupeKeys(keys: KeyEntry[]): KeyEntry[] {
   const seen = new Set<string>();
   const out: KeyEntry[] = [];
-  for (const entry of entries) {
-    if (seen.has(entry.key)) continue;
-    seen.add(entry.key);
-    out.push(entry);
+  for (const entry of keys) {
+    const id = entry.id || fingerprint(entry.key);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ ...entry, id });
   }
   return out;
 }
 
-function toPositiveInt(value: unknown, fallback: number): number {
-  const num = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
-  return Number.isFinite(num) && num > 0 ? num : fallback;
-}
+/** Remove keys by id prefix, 1-based index, or label. Returns [removed, kept]. */
+export function removeKeys(cfg: Config, target: string): { removed: KeyEntry[]; kept: KeyEntry[] } {
+  const t = target.toLowerCase();
+  const index = Number(t);
+  const removed: KeyEntry[] = [];
+  const kept: KeyEntry[] = [];
 
-function readConfigFile(paths: string[]): {
-  file?: string;
-  data: Record<string, unknown>;
-} {
-  for (const path of paths) {
-    if (!existsSync(path)) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(path, "utf8"));
-    } catch (error) {
-      throw new ConfigError(`Config file is not valid JSON: ${path}\n${(error as Error).message}`);
-    }
-    return { file: path, data: (parsed ?? {}) as Record<string, unknown> };
-  }
-  return { data: {} };
-}
+  cfg.keys.forEach((entry, i) => {
+    const match =
+      (Number.isInteger(index) && index >= 1 && index - 1 === i) ||
+      entry.id.toLowerCase().startsWith(t) ||
+      (entry.label ?? "").toLowerCase() === t;
+    if (match) removed.push(entry);
+    else kept.push(entry);
+  });
 
-function envStr(...names: string[]): string | undefined {
-  for (const name of names) {
-    const value = process.env[name];
-    if (typeof value === "string" && value.trim().length > 0) return value.trim();
-  }
-  return undefined;
-}
-
-export function loadConfig(overrides: CliOverrides = {}): AppConfig {
-  const paths = candidateConfigPaths(overrides.config);
-  const { file, data } = readConfigFile(paths);
-
-  const envKeys = envStr("MEL_KEYS", "ELEVENLABS_KEYS", "ELEVENLABS_API_KEYS");
-  const fileKeys = normalizeKeys(data["keys"] ?? data["apiKeys"]);
-  const flagKeys = overrides.keys ? splitKeys(overrides.keys) : [];
-
-  const keys = dedupe([...flagKeys, ...normalizeKeys(envKeys), ...fileKeys]).map((entry, index) => ({
-    key: entry.key,
-    label: entry.label ?? `key-${index + 1}`,
-  }));
-
-  if (keys.length === 0) {
-    throw new ConfigError(
-      [
-        "No API keys found.",
-        "",
-        "Provide them in one of these ways:",
-        "  1. --keys \"label=sk_xxx,backup=sk_yyy\"",
-        "  2. export MEL_KEYS=\"sk_xxx,sk_yyy\"",
-        "  3. config file with { \"keys\": [{ \"key\": \"sk_xxx\", \"label\": \"main\" }] }",
-        "",
-        "Searched for config files:",
-        ...paths.map((path) => `  - ${path}`),
-      ].join("\n"),
-    );
-  }
-
-  const baseUrl = String(
-    overrides.baseUrl ?? envStr("MEL_BASE_URL", "ELEVENLABS_BASE_URL") ?? data["baseUrl"] ?? DEFAULT_BASE_URL,
-  ).replace(/\/+$/, "");
-
-  const host = String(overrides.host ?? envStr("MEL_HOST") ?? data["host"] ?? DEFAULT_HOST);
-  const port = toPositiveInt(overrides.port ?? envStr("MEL_PORT") ?? data["port"], DEFAULT_PORT);
-  const proxyToken = overrides.token ?? envStr("MEL_TOKEN", "MEL_PROXY_TOKEN") ??
-    (typeof data["proxyToken"] === "string" ? (data["proxyToken"] as string) : undefined);
-
-  const cooldownMs = toPositiveInt(
-    overrides.cooldownMs ?? data["cooldownMs"],
-    DEFAULT_COOLDOWN_MS,
-  );
-  const quotaCooldownMs = toPositiveInt(
-    overrides.quotaCooldownMs ?? data["quotaCooldownMs"],
-    DEFAULT_QUOTA_COOLDOWN_MS,
-  );
-  const maxCooldownMs = toPositiveInt(data["maxCooldownMs"], Math.max(DEFAULT_MAX_COOLDOWN_MS, cooldownMs));
-
-  return {
-    keys,
-    baseUrl,
-    host,
-    port,
-    proxyToken: proxyToken && proxyToken.length > 0 ? proxyToken : undefined,
-    cooldownMs,
-    quotaCooldownMs,
-    maxCooldownMs,
-    configFile: file,
-  };
-}
-
-/** ASCII-only mask, safe to use in HTTP header values. */
-export function maskKeyAscii(key: string): string {
-  if (key.length <= 10) return "***";
-  return `${key.slice(0, 6)}***${key.slice(-4)}`;
-}
-
-export function maskKey(key: string): string {
-  if (key.length <= 10) return `${key.slice(0, 3)}…`;
-  return `${key.slice(0, 6)}…${key.slice(-4)}`;
+  return { removed, kept };
 }
