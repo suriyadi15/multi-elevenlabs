@@ -35,9 +35,22 @@ printf '\nmulti-elevenlabs installer\n\n'
 
 # --- 1. bun ---------------------------------------------------------------
 if ! command -v bun >/dev/null 2>&1; then
+  for candidate in "$HOME/.bun/bin/bun" /usr/local/bin/bun /opt/bun/bin/bun; do
+    if [ -x "$candidate" ]; then
+      PATH="$(dirname "$candidate"):$PATH"
+      export PATH
+      break
+    fi
+  done
+fi
+
+if ! command -v bun >/dev/null 2>&1; then
   say "bun not found — installing to ~/.bun/bin"
-  curl -fsSL https://bun.sh/install | sh >/dev/null 2>&1 || die "failed to install bun"
+  if ! curl -fsSL https://bun.sh/install | sh >/dev/null 2>&1; then
+    die "failed to install bun automatically; install it manually: https://bun.sh"
+  fi
   export PATH="$HOME/.bun/bin:$PATH"
+  command -v bun >/dev/null 2>&1 || die "bun installed but not on PATH; add ~/.bun/bin to PATH"
 fi
 BUN_BIN="$(command -v bun)"
 say "bun: $("$BUN_BIN" --version) ($BUN_BIN)"
